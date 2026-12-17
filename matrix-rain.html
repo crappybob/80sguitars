@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Matrix Rain</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+      }
+      body {
+        padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      #rain {
+        position: fixed;
+        inset: 0;
+        display: block;
+        width: 100vw;
+        height: 100dvh;
+        background: radial-gradient(ellipse at center, #021207 0%, #000000 72%);
+      }
+      /* Soft vignette so the edges fall off like a dark room. */
+      #vignette {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background: radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.55) 100%);
+      }
+      #hint {
+        position: fixed;
+        left: 50%;
+        bottom: calc(18px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
+        transform: translateX(-50%);
+        font-family: "Courier New", ui-monospace, monospace;
+        font-size: 12px;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        color: rgba(120, 255, 150, 0.75);
+        text-shadow: 0 0 8px rgba(0, 255, 65, 0.8);
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 1;
+        transition: opacity 1.6s ease;
+      }
+      #hint.faded { opacity: 0; }
+      @media (max-width: 520px) {
+        #hint { font-size: 10px; letter-spacing: 0.1em; }
+      }
+      #paused {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        font-family: "Courier New", ui-monospace, monospace;
+        font-size: 15px;
+        letter-spacing: 0.5em;
+        text-indent: 0.5em;
+        color: rgba(190, 255, 205, 0.9);
+        text-shadow: 0 0 14px rgba(0, 255, 65, 0.9);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.25s ease;
+      }
+      #paused.show { opacity: 1; }
+    </style>
+  </head>
+  <body>
+    <canvas id="rain" aria-label="Falling green Matrix code" role="img"></canvas>
+    <div id="vignette"></div>
+    <div id="hint">Tap to pause &middot; Double-tap for fullscreen</div>
+    <div id="paused">PAUSED</div>
+
+    <script>
+      (function () {
+        "use strict";
+
+        var canvas = document.getElementById("rain");
+        var ctx = canvas.getContext("2d");
+        var hint = document.getElementById("hint");
+        var pausedEl = document.getElementById("paused");
+
+        // Half-width katakana (the film's signature glyphs) mixed with
+        // digits, a few latin letters, and symbols.
+        var GLYPHS =
+          "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ" +
+          "ｧｨｩｪｫｬｭｮｯｰ" +
+          "0123456789" +
+          "Z:・.=*+-<>¦｜╌ﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏｹﾒｴｶｷﾑﾕﾗｾﾈｽﾀﾇﾍ";
+        var glyphList = GLYPHS.split("");
+
+        function rand(min, max) { return min + Math.random() * (max - min); }
+        function randInt(min, max) { return Math.floor(rand(min, max + 1)); }
+        function pickGlyph() { return glyphList[(Math.random() * glyphList.length) | 0]; }
+
+        var W = 0, H = 0, dpr = 1;
+        var columns = [];
+        var colWidth = 20;
+
+        // Pre-built color ramp for trail positions: index 0 is just behind
+        // the head, higher indexes fade toward black-green.
+        var RAMP_STEPS = 40;
+        var ramp = [];
+        for (var i = 0; i < RAMP_STEPS; i++) {
+          var t = i / (RAMP_STEPS - 1);            // 0 head-adjacent, 1 tail
+          var g = Math.round(255 - t * 205);        // 255 -> 50
+          var r = Math.round(140 * Math.pow(1 - t, 3));
+          var b = Math.round(150 * Math.pow(1 - t, 3));
+          var a = 1 - Math.pow(t, 1.6) * 0.92;
+          ramp.push("rgba(" + r + "," + g + "," + b + "," + a.toFixed(3) + ")");
+        }
+
+        function makeColumn(x, scatter) {
+          // Depth layer: background columns are smaller and dimmer,
+          // foreground columns larger and brighter.
+          var depth = Math.random();               // 0 far, 1 near
+          var fontSize = Math.round(13 + depth * 9); // 13..22px
+          var length = randInt(10, 34);
+          var glyphs = [];
+          for (var j = 0; j < length; j++) glyphs.push(pickGlyph());
+          return {
+            x: x,
+            fontSize: fontSize,
+            rowH: fontSize * 1.08,
+            depth: depth,
+            brightness: 0.35 + depth * 0.65,
+            length: length,
+            glyphs: glyphs,
+            // Head position in rows. Scattered on first build so the
+            // screen is already full of rain when the page opens.
+            head: scatter ? rand(-length, H / (fontSize * 1.08)) : rand(-length - 18, -2),
+            speed: rand(7, 26) * (0.55 + depth * 0.7), // rows per second
+            wait: scatter ? 0 : rand(0, 2.4),          // pause before a new stream
+            mutateSeed: Math.random()
+          };
+        }
+
+        function build() {
+          dpr = Math.min(window.devicePixelRatio || 1, 2);
+          W = window.innerWidth;
+          H = window.innerHeight;
+          canvas.width = Math.round(W * dpr);
+          canvas.height = Math.round(H * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          colWidth = W < 520 ? 16 : 20;
+          var count = Math.ceil(W / colWidth) + 1;
+          columns = [];
+          for (var c = 0; c < count; c++) {
+            columns.push(makeColumn(c * colWidth + colWidth / 2, true));
+          }
+        }
+
+        function resetColumn(col) {
+          var fresh = makeColumn(col.x, false);
+          col.fontSize = fresh.fontSize;
+          col.rowH = fresh.rowH;
+          col.depth = fresh.depth;
+          col.brightness = fresh.brightness;
+          col.length = fresh.length;
+          col.glyphs = fresh.glyphs;
+          col.head = fresh.head;
+          col.speed = fresh.speed;
+          col.wait = fresh.wait;
+        }
+
+        var pointerX = -9999, pointerY = -9999;
+
+        function draw() {
+          ctx.fillStyle = "#000";
+          ctx.fillRect(0, 0, W, H);
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+
+          for (var c = 0; c < columns.length; c++) {
+            var col = columns[c];
+            if (col.wait > 0) continue;
+
+            ctx.font = col.fontSize + 'px "Courier New", monospace';
+            var headRow = Math.floor(col.head);
+            var nearPointer = Math.abs(col.x - pointerX) < 90;
+
+            for (var j = 0; j < col.length; j++) {
+              var row = headRow - j;
+              if (row < 0) continue;
+              var y = row * col.rowH;
+              if (y > H) continue;
+
+              // Glyphs flicker and swap as the stream falls, fastest
+              // near the head, like the code rewriting itself.
+              var mutateChance = j === 0 ? 0.5 : 0.012 + 0.05 * Math.pow(1 - j / col.length, 2);
+              if (Math.random() < mutateChance) col.glyphs[j] = pickGlyph();
+
+              if (j === 0) {
+                // The leading glyph burns near-white with a green halo.
+                ctx.shadowColor = "rgba(0, 255, 65, 0.95)";
+                ctx.shadowBlur = 14 * col.brightness + (nearPointer ? 10 : 0);
+                ctx.fillStyle = nearPointer ? "#ffffff" : "#e6ffe9";
+                ctx.fillText(col.glyphs[j], col.x, y);
+                ctx.shadowBlur = 0;
+              } else {
+                var rampIdx = Math.min(
+                  RAMP_STEPS - 1,
+                  Math.floor((j / col.length) * RAMP_STEPS)
+                );
+                ctx.globalAlpha = col.brightness * (nearPointer ? 1 : 0.92);
+                ctx.fillStyle = ramp[rampIdx];
+                ctx.fillText(col.glyphs[j], col.x, y);
+                ctx.globalAlpha = 1;
+              }
+            }
+          }
+        }
+
+        function step(dt) {
+          for (var c = 0; c < columns.length; c++) {
+            var col = columns[c];
+            if (col.wait > 0) { col.wait -= dt; continue; }
+            // Occasional speed drift keeps streams from feeling metronomic.
+            if (Math.random() < 0.004) col.speed = Math.max(4, Math.min(34, col.speed * rand(0.7, 1.4)));
+            col.head += col.speed * dt;
+            var tailRow = col.head - col.length;
+            if (tailRow * col.rowH > H + 40) resetColumn(col);
+          }
+        }
+
+        var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        var paused = false;
+        var lastTime = 0;
+        var frameMs = 1000 / 30; // 30fps stepping reads like the film
+        var accumulator = 0;
+
+        function loop(now) {
+          requestAnimationFrame(loop);
+          if (!lastTime) lastTime = now;
+          var dt = Math.min(now - lastTime, 100);
+          lastTime = now;
+          if (paused) return;
+          accumulator += dt;
+          if (accumulator < frameMs) return;
+          var stepDt = accumulator / 1000;
+          accumulator = 0;
+          step(stepDt);
+          draw();
+        }
+
+        function setPaused(value) {
+          paused = value;
+          pausedEl.classList.toggle("show", paused);
+        }
+
+        function toggleFullscreen() {
+          if (document.fullscreenElement) {
+            document.exitFullscreen().catch(function () {});
+          } else if (document.documentElement.requestFullscreen) {
+            document.documentElement.requestFullscreen().catch(function () {});
+          }
+        }
+
+        // Single tap/click pauses. A double tap fires two clicks (pause
+        // toggles twice, back to running) plus dblclick for fullscreen.
+        document.addEventListener("click", function () { setPaused(!paused); });
+        document.addEventListener("dblclick", function (e) {
+          e.preventDefault();
+          toggleFullscreen();
+        });
+        document.addEventListener("keydown", function (e) {
+          if (e.code === "Space") { e.preventDefault(); setPaused(!paused); }
+          if (e.key === "f" || e.key === "F") toggleFullscreen();
+        });
+        document.addEventListener("pointermove", function (e) {
+          pointerX = e.clientX;
+          pointerY = e.clientY;
+        });
+        document.addEventListener("pointerleave", function () {
+          pointerX = -9999; pointerY = -9999;
+        });
+
+        var resizeTimer = null;
+        window.addEventListener("resize", function () {
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(function () {
+            build();
+            draw();
+          }, 120);
+        });
+
+        build();
+        draw();
+
+        if (reducedMotion) {
+          hint.textContent = "Tap to start the rain";
+          var started = false;
+          document.addEventListener("click", function startOnce() {
+            if (started) return;
+            started = true;
+            setPaused(false);
+            hint.classList.add("faded");
+            requestAnimationFrame(loop);
+          });
+        } else {
+          requestAnimationFrame(loop);
+          setTimeout(function () { hint.classList.add("faded"); }, 4200);
+        }
+      })();
+    </script>
+  </body>
+</html>
